@@ -205,8 +205,15 @@ void mark(const Session &s, unsigned step) {native_touch_step = step; rows(s);}
  * stopped the boot at ~68 s with the sda30 ring silent from "SourceStorage: Data disk started" onward. printf
  * is what writes that ring (SourceStorage.cpp:80 reaches it the same way), so each stage brackets itself here:
  * the last "in" line without its "out" is the stage that hung, and its rc names the failure when it returns. */
-void traceIn(const char *what) {printf("fts-trace: %s in\n", what);}
-void traceOut(const char *what, int rc) {printf("fts-trace: %s out rc=%d\n", what, rc);}
+// printf only appends to the kernel's msgbuf ring; BootLog's writer copies that ring to sda30 once every LogPeriodMs (2 s), and it
+// exists only after SourceStorage has started UFS and opened the window. A probe that hangs therefore loses everything it printed
+// inside the last period, which is exactly the line that names the hung stage. boot_log_sync_now() copies the ring and waits for the
+// medium, so each trace line is on the device before the next instruction runs. It returns -1 until the window is open, in which case
+// the line stays in the ring and the writer stores it with its first round.
+extern "C" int boot_log_sync_now(void) __attribute__((weak_import));
+static void traceFlush(void) {if (&boot_log_sync_now) boot_log_sync_now();}
+void traceIn(const char *what) {printf("fts-trace: %s in\n", what); traceFlush();}
+void traceOut(const char *what, int rc) {printf("fts-trace: %s out rc=%d\n", what, rc); traceFlush();}
 
 // snprintf returns the length it would have written, so a running offset must be clamped before the next append.
 struct Out {
@@ -838,11 +845,22 @@ static bool ftsRail(Session &s) {
     return true;
 }
 
+// The probe is called from bsd_autoconf(), long before SourceStorage starts UFS and opens its log window, so a trace printed there
+// reaches the kernel msgbuf ring but has no writer to copy it out. Waiting for the window here puts every stage line in sda30 even
+// when a stage never returns: the wait is bounded, and an image without (or with a refused) log window falls through immediately and
+// behaves as before.
+extern "C" int boot_log_window_ready(void) __attribute__((weak_import));
+static void touchAwaitLogWindow(void) {
+    if (!&boot_log_window_ready) return;
+    for (int i = 0; i < 6000 && !boot_log_window_ready(); ++i) IOSleep(10);   // 60 s: the writer's first round lands near 28 s
+}
+
 static void touchThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(),"sheng-touch");
     Session *s = static_cast<Session *>(IOMallocType(Session));
     if (!s) {fail(0, -12); return;}
     bzero(s, sizeof *s);
+    touchAwaitLogWindow();
     unsigned stage = native_touch_stage_req, hz = TB_SPI_DEFAULT_HZ;
     // This board's part is an ST FTS2, so the default `sheng-touch=4` from board.toml (the plain
     // "Boot" entry) selects the FTS read-only path, and so does 5. It keeps stages 1-3 (power, pins,
@@ -1173,13 +1191,8 @@ static void swipeThread(void *parameter, wait_result_t) {
 }
 
 extern "C" void native_touch_probe(void) {
-    // Unconditional, before PE_parse_boot_argn: it separates "XNU never called the probe" and "the probe
-    // was called but declined the boot arg" from "the probe ran and hung", which the trace below cannot.
-    printf("fts-trace: probe entered\n");
     unsigned stage = 0;
-    int have = PE_parse_boot_argn("sheng-touch", &stage, sizeof stage);
-    printf("fts-trace: boot arg sheng-touch have=%d stage=%u req=%u\n", have, stage, native_touch_stage_req);
-    if (!have || stage < 1 || native_touch_stage_req) {printf("fts-trace: probe declined\n"); return;}
+    if (!PE_parse_boot_argn("sheng-touch", &stage, sizeof stage) || stage < 1 || native_touch_stage_req) return;
     // On this board 3 and above are all the FTS read-only path, so the clamp only has to keep the value
     // in the range the probe records; it no longer guards a firmware stage.
     if (stage > 5) stage = 5;
@@ -1187,6 +1200,7 @@ extern "C" void native_touch_probe(void) {
     // Declared here as well: an image whose touch thread never reaches its first stage is otherwise
     // indistinguishable from a probe that was never asked to run.
     printf("fts-trace: native_touch_probe stage=%u\n", stage);
+    traceFlush();
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else {native_touch_error = -12; printf("fts-trace: touch thread start failed\n");}

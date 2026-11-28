@@ -276,7 +276,8 @@ struct boot_log_msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_b
 extern struct boot_log_msgbuf *msgbufp;
 
 enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 32, LogSlotFirst = 33, LogSlotBlocks = 16, LogPeriodMs = 2000, LogMaxErrors = 3,
-      LogExportStage = 64};   // export bytes staged per write: 256 KiB
+      LogExportStage = 64,      // export bytes staged per write: 256 KiB
+      LogSyncNotReady = -1};    // boot_log_sync_now: no window, so nothing was stored
 struct boot_log_header {
   char magic[8];                 // "SHLOG001"
   uint32_t version, header_bytes;
@@ -299,8 +300,14 @@ volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
 const char *volatile boot_log_open_refusal;
 volatile uint64_t boot_log_first_lba;
 static int boot_log_started;
+// Set by the writer once native_ufs_log_open() has accepted its window. A boot-path probe waits on it before printing, because a line
+// printed while the writer is still polling for the window is in the msgbuf ring but nothing has stored it yet, and a probe that then
+// hangs would leave the ring untouched.
+static volatile int boot_log_window_open;
 static uint8_t *boot_log_buffer;   // LogMsgBlocks blocks: the message buffer, then reused for a slot and the header
 static uint8_t *boot_log_panic_buffer;   // LogMsgBlocks blocks for boot_log_panic_flush, which must not touch the writer's buffer
+static uint8_t *boot_log_sync_buffer;    // the same for boot_log_sync_now, guarded by sync_lock: a panic can run on another CPU
+static IOLock *sync_lock;
 static struct boot_log_header *volatile boot_log_live;   // the writer's header once its window is open
 
 // The export: boot_log_export_put takes the blob's pieces in order (any thread) and writes them through a staging buffer straight into
@@ -1807,6 +1814,7 @@ static void writer(void *arg, wait_result_t result) {
     IOSleep(1000);
   }
   boot_log_first_lba = first;
+  boot_log_window_open = 1;
   const uint32_t slot_count = (uint32_t)((blocks - LogSlotFirst) / LogSlotBlocks);
   if (&native_ufs_export_blocks && &native_ufs_export_write) {
     IOLockLock(export_lock);
@@ -1900,6 +1908,35 @@ static void writer(void *arg, wait_result_t result) {
   }
 }
 
+// Non-zero once the writer's window is on the medium, so a boot-path probe can hold its first trace line until a reader exists.
+int boot_log_window_ready(void) {return boot_log_window_open;}
+
+// Writes the current message buffer and then a header that makes it visible, and waits for the medium. A probe that runs on the boot
+// path before the writer's first round can call this to put its own lines in the ring: the writer's message buffer is the kernel's
+// printf ring, so anything printed before this call is included. Unlike boot_log_panic_flush this needs no panic and does not consume
+// the one-shot panic write, but it returns immediately when the UFS log window is not open yet -- the writer still owns the window in
+// that case and the caller learns nothing can be stored rather than blocking on the medium.
+// Returns 0 when the lines are on the medium and LogSyncNotReady when they are not.
+int boot_log_sync_now(void) {
+  struct boot_log_header *live = boot_log_live;
+  if (!live || !boot_log_sync_buffer || !sync_lock || !&native_ufs_log_write || !&native_ufs_log_sync) return LogSyncNotReady;
+  int ok;
+  // One caller at a time: the panic path can run on another CPU and boot_log_panic_flush uses its own buffer, which this must not touch.
+  IOLockLock(sync_lock);
+  uint32_t n = copy_msgbuf(boot_log_sync_buffer);
+  struct boot_log_header h = *live;
+  h.msg_bytes = n; h.rounds++;
+  ok = native_ufs_log_write(LogMsgFirst, LogMsgBlocks, boot_log_sync_buffer);
+  if (ok) {
+    memset(boot_log_sync_buffer, 0, LogBlock);
+    memcpy(boot_log_sync_buffer, &h, sizeof h);
+    ok = native_ufs_log_write(0, 1, boot_log_sync_buffer);
+  }
+  if (ok) ok = native_ufs_log_sync();
+  IOLockUnlock(sync_lock);
+  return ok ? 0 : LogSyncNotReady;
+}
+
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
 // other CPUs still running: the message buffer with the panic text appended, then a header (state 5) that makes it visible, written
 // through NativeUfs's panic path. Only the first call writes; a panic before the writer opened its window writes nothing.
@@ -1953,6 +1990,9 @@ void boot_log_tick(unsigned now) {
   boot_log_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
   if (!boot_log_buffer) return;
   boot_log_panic_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  boot_log_sync_buffer = (uint8_t *)IOMallocAligned(LogMsgBlocks * LogBlock, LogBlock);
+  if (!boot_log_panic_buffer || !boot_log_sync_buffer) return;
+  sync_lock = IOLockAlloc();
   prof_snap = (uint64_t *)IOMalloc(1024 * sizeof(uint64_t));
   prof_rank = (uint64_t *)IOMalloc(2048 * sizeof(uint64_t));
   compose_spawn = (char *)IOMalloc(16384);
