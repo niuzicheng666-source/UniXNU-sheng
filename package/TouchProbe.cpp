@@ -820,9 +820,16 @@ static bool ftsRail(Session &s) {
            TB_FTS_AVDD_RESOURCE, avdd.address);
     traceOut("ftsRail.cmdDb", 0);
     if (!mapRegion(TB_FTS_RSC_BASE, TB_FTS_RSC_SIZE, s.rsc)) {printf("fts-trace: ftsRail rsc map failed\n"); traceOut("ftsRail", -12); return false;}
+    // The rsc window, its first word and the shared lock are separate hazards: a mapping that returns no address, a register read that
+    // never answers and a lock that waits for a TCS owner are three different faults, and only the line after each says which one ran.
+    printf("fts-trace: ftsRail rsc mapped va=%lx\n", (unsigned long)s.rsc.va);
+    traceFlush();
     const QcomRscLayout layout = qcom_rsc_layout(rd32(s.rsc.va, 0));
+    printf("fts-trace: ftsRail layout=%d\n", (int)layout);
+    traceFlush();
     AppsSmmuLock tcsOwner;
     printf("fts-trace: ftsRail tcs=%d lock=%d\n", TB_FTS_RSC_TCS, tcsOwner.ready() ? 1 : 0);
+    traceFlush();
     // Each rail request is bracketed on its own: a TCS that never drains hangs inside one send(), and the
     // last "send" line without its "done" names which of the six it was.
     auto send = [&](const char *tag, uint32_t address, uint32_t value) {
