@@ -791,8 +791,12 @@ static int ftsProbe(Session &s, unsigned hz) {
 
 /* The rails: dvdd (L12B, 1.8 V) first, then avdd (L16B, 2.8 V). Same TCS mechanics as
  * AudioProbe::micRail(), on the same TCS 2 under the same AppsSmmuLock: drv@2's tcs-config allocates
- * TCS 0-3 only, and 0-2 are the ones working code already drives. */
-static bool ftsRail(Session &s) {
+ * TCS 0-3 only, and 0-2 are the ones working code already drives.
+ *
+ * Not called while the boot measures the stages after it: the image that instrumented this function stopped
+ * between its lock line and its first TCS request, and the same request sequence in micRail() has never been
+ * seen to hang, so the next image skips it and lets the bus, clock, reset and chip-id stages run. */
+[[maybe_unused]] static bool ftsRail(Session &s) {
     traceIn("ftsRail");
     constexpr size_t kDbSize = 0x20000;
     struct CmdDbCopy {
@@ -891,7 +895,10 @@ static void touchThread(void *, wait_result_t) {
         // own rails, clock, pins and chip id, then leave. The Novatek identification, firmware download
         // and scanning below are never entered -- every exit of this branch breaks.
         if (ftsMode) {
-            if (!ftsRail(*s)) {fail(2, -6); printf("fts-trace: ftsRail failed, stopping\n"); rows(*s); break;}
+            // The rail vote is skipped for this measurement only: see ftsRail() above. The stages that follow it
+            // still run, so their trace lines say whether anything past the rails stalls or the rails alone do.
+            if (TB_FTS_RAILS_SKIPPED) {printf("fts-trace: ftsRail skipped\n"); traceFlush();}
+            else if (!ftsRail(*s)) {fail(2, -6); printf("fts-trace: ftsRail failed, stopping\n"); rows(*s); break;}
             // The bus is brought up at the clock this engine already ran at on out-45136340399
             // (TB_SPI_DEFAULT_HZ, 19.2 MHz -- the board DT's spi-max-frequency), not the 4 MHz
             // bring-up rate: the desktopping image ran GENI-SPI transfers at 19.2 MHz on this same

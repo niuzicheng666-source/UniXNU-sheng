@@ -101,6 +101,9 @@ static inline uint32_t tb_pin_cfg(unsigned func, unsigned drive_code) {return (f
 #define TB_FTS_AVDD_RESOURCE "ldob16"
 #define TB_FTS_DVDD_UV 1800000u
 #define TB_FTS_AVDD_UV 2800000u
+/* 1 leaves the rail vote out of the probe for one image: the stages after it then run without it, and their trace
+ * lines say whether anything past the rails stalls or the rails alone do. 0 restores the vote. */
+#define TB_FTS_RAILS_SKIPPED 1
 static inline uint32_t tb_tlmm_ctl(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE;}
 static inline uint32_t tb_tlmm_io(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE+4;}
 
