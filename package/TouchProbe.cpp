@@ -825,7 +825,8 @@ static bool ftsRail(Session &s) {
     printf("fts-trace: ftsRail rsc mapped va=%lx\n", (unsigned long)s.rsc.va);
     traceFlush();
     const QcomRscLayout layout = qcom_rsc_layout(rd32(s.rsc.va, 0));
-    printf("fts-trace: ftsRail layout=%d\n", (int)layout);
+    printf("fts-trace: ftsRail layout stride=%u/%u status=%u cmd=%u\n",
+           layout.tcs_stride, layout.cmd_stride, layout.status, layout.cmd_data);
     traceFlush();
     AppsSmmuLock tcsOwner;
     printf("fts-trace: ftsRail tcs=%d lock=%d\n", TB_FTS_RSC_TCS, tcsOwner.ready() ? 1 : 0);
