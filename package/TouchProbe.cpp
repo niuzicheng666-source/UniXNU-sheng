@@ -793,9 +793,10 @@ static int ftsProbe(Session &s, unsigned hz) {
  * AudioProbe::micRail(), on the same TCS 2 under the same AppsSmmuLock: drv@2's tcs-config allocates
  * TCS 0-3 only, and 0-2 are the ones working code already drives.
  *
- * Not called while the boot measures the stages after it: the image that instrumented this function stopped
- * between its lock line and its first TCS request, and the same request sequence in micRail() has never been
- * seen to hang, so the next image skips it and lets the bus, clock, reset and chip-id stages run. */
+ * The voltage goes to VRM addr+0 in millivolts, as powerRails() and micRail() send it: the first vote passed
+ * microvolts (1800000/2800000), which asks for 1800 V/2800 V and wedged the RSC on the first request. Nothing
+ * under the lock touches the medium — the UFS log write takes this same SMMU lock, so a flush here parks both
+ * threads — and the irq status of each contact is read before finish clears it, then printed after the release. */
 [[maybe_unused]] static bool ftsRail(Session &s) {
     traceIn("ftsRail");
     constexpr size_t kDbSize = 0x20000;
@@ -832,27 +833,36 @@ static int ftsProbe(Session &s, unsigned hz) {
     printf("fts-trace: ftsRail layout stride=%u/%u status=%u cmd=%u\n",
            layout.tcs_stride, layout.cmd_stride, layout.status, layout.cmd_data);
     traceFlush();
-    AppsSmmuLock tcsOwner;
-    printf("fts-trace: ftsRail tcs=%d lock=%d\n", TB_FTS_RSC_TCS, tcsOwner.ready() ? 1 : 0);
-    traceFlush();
-    // Each rail request is bracketed on its own: a TCS that never drains hangs inside one send(), and the
-    // last "send" line without its "done" names which of the six it was.
-    auto send = [&](const char *tag, uint32_t address, uint32_t value) {
-        printf("fts-trace: ftsRail send %s addr=0x%08x val=%u\n", tag, address, value);
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, &address, &value, 1, writes, 16);
-        for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 16);
-        for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-        printf("fts-trace: ftsRail send %s done n=%u m=%u\n", tag, n, m);
-    };
-    send("dvdd-mode", dvdd.address + 8, 7);                 // high power mode
-    send("dvdd-uv", dvdd.address, TB_FTS_DVDD_UV);        // 1.8 V, at the regulator's min = max
-    send("dvdd-en", dvdd.address + 4, 1);
-    send("avdd-mode", avdd.address + 8, 7);
-    send("avdd-uv", avdd.address, TB_FTS_AVDD_UV);        // 2.8 V, at the regulator's min = max (NOT 3.3 V)
-    send("avdd-en", avdd.address + 4, 1);
+    // The lock covers the six sends and nothing else: the log write below takes this same SMMU lock, so every
+    // printf inside stays in the memory msgbuf and the one flush happens after the scope closes.
+    uint32_t irq[6] = {0, 0, 0, 0, 0, 0};   // irq status bits read before each finish clears them
+    {
+        AppsSmmuLock tcsOwner;
+        printf("fts-trace: ftsRail tcs=%d lock=%d\n", TB_FTS_RSC_TCS, tcsOwner.ready() ? 1 : 0);
+        // Each rail request is bracketed on its own: a TCS that never drains hangs inside one send(), and the
+        // last "send" line without its "done" names which of the six it was.
+        unsigned irqCount = 0;
+        auto send = [&](const char *tag, uint32_t address, uint32_t value) {
+            printf("fts-trace: ftsRail send %s addr=0x%08x val=%u\n", tag, address, value);
+            QcomRpmhWrite writes[16];
+            const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, &address, &value, 1, writes, 16);
+            for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+            IOSleep(2);
+            if (irqCount < sizeof irq / sizeof irq[0]) irq[irqCount++] = rd32(s.rsc.va, layout.irq_status);
+            const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 16);
+            for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+            printf("fts-trace: ftsRail send %s done n=%u m=%u\n", tag, n, m);
+        };
+        send("dvdd-mode", dvdd.address + 8, 7);              // 7: HPM, as powerRails() and micRail() send it
+        send("dvdd-mv", dvdd.address, TB_FTS_DVDD_MV);       // 1800 mV, the regulator's min = max
+        send("dvdd-en", dvdd.address + 4, 1);
+        send("avdd-mode", avdd.address + 8, 7);
+        send("avdd-mv", avdd.address, TB_FTS_AVDD_MV);       // 2800 mV, the max (NOT 3300)
+        send("avdd-en", avdd.address + 4, 1);
+    }
+    // Out of the lock: one line for the six handshake reads, then a flush that no longer runs under it.
+    printf("fts-trace: ftsRail irq [0]=0x%08x [1]=0x%08x [2]=0x%08x [3]=0x%08x [4]=0x%08x [5]=0x%08x\n",
+           irq[0], irq[1], irq[2], irq[3], irq[4], irq[5]);
     traceOut("ftsRail", 0);
     return true;
 }

@@ -99,11 +99,14 @@ static inline uint32_t tb_pin_cfg(unsigned func, unsigned drive_code) {return (f
 /* Power: dvdd (L12B 1.8 V) first, then avdd (L16B 2.8 V), as the task fixed. */
 #define TB_FTS_DVDD_RESOURCE "ldob12"
 #define TB_FTS_AVDD_RESOURCE "ldob16"
-#define TB_FTS_DVDD_UV 1800000u
-#define TB_FTS_AVDD_UV 2800000u
-/* 1 leaves the rail vote out of the probe for one image: the stages after it then run without it, and their trace
- * lines say whether anything past the rails stalls or the rails alone do. 0 restores the vote. */
-#define TB_FTS_RAILS_SKIPPED 1
+/* RPMh VRM addr+0 carries millivolts, not microvolts: QcomDwc3::powerRails() passes 880/1200/1800/3104 and
+ * AudioProbe::micRail() passes 1800 to the same register in the same order (mode, voltage, enable). The first
+ * vote passed microvolts (1800000/2800000), which asks for 1800 V/2800 V and wedges the RSC on the first request. */
+#define TB_FTS_DVDD_MV 1800u
+#define TB_FTS_AVDD_MV 2800u
+/* 0 votes the rails as part of the probe. 1 leaves the vote out for one image: the stages after it then run
+ * without it, and their trace lines say whether anything past the rails stalls or the rails alone do. */
+#define TB_FTS_RAILS_SKIPPED 0
 static inline uint32_t tb_tlmm_ctl(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE;}
 static inline uint32_t tb_tlmm_io(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE+4;}
 
