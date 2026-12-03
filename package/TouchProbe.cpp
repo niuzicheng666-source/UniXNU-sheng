@@ -735,7 +735,9 @@ static void ftsReset(Session &s) {
     ctl[1] = 1;                                             // release high
     __asm__ volatile("dsb sy" ::: "memory");
     printf("fts-trace: ftsReset released high\n");
-    IOSleep(20);
+    // ST FTS needs 20-50 ms from reset release to a usable bus; the previous 20 ms left the first xfer 13.3 ms
+    // after release, inside the part's boot window. 50 ms is the top of the documented range.
+    IOSleep(50);
     traceOut("ftsReset", 0);
 }
 
@@ -848,7 +850,10 @@ static int ftsProbe(Session &s, unsigned hz) {
             const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, &address, &value, 1, writes, 16);
             for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
             IOSleep(2);
-            if (irqCount < sizeof irq / sizeof irq[0]) irq[irqCount++] = rd32(s.rsc.va, layout.irq_status);
+            // QcomRscLayout offsets are relative to the TCS block (DRV base + tcs-offset), so the read needs the same
+            // 0xd00 base the writes above use. Without it this reads a DRV-level register that no TCS touches, and six
+            // samples come back identical no matter what the votes did.
+            if (irqCount < sizeof irq / sizeof irq[0]) irq[irqCount++] = rd32(s.rsc.va, 0xd00 + layout.irq_status);
             const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 16);
             for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
             printf("fts-trace: ftsRail send %s done n=%u m=%u\n", tag, n, m);
@@ -863,6 +868,9 @@ static int ftsProbe(Session &s, unsigned hz) {
     // Out of the lock: one line for the six handshake reads, then a flush that no longer runs under it.
     printf("fts-trace: ftsRail irq [0]=0x%08x [1]=0x%08x [2]=0x%08x [3]=0x%08x [4]=0x%08x [5]=0x%08x\n",
            irq[0], irq[1], irq[2], irq[3], irq[4], irq[5]);
+    // A TCS vote is accepted before the regulator's own ramp completes, so the rails are still settling when the
+    // chip is reset below. 20 ms covers a PMIC5 LDO's ramp; the probe read the id 10 ms after reset release before.
+    IOSleep(20);
     traceOut("ftsRail", 0);
     return true;
 }
@@ -892,7 +900,8 @@ static void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("sheng-touch-hz", &hz, sizeof hz);
     if (hz < 100000 || hz > TB_SPI_MAX_HZ) hz = TB_SPI_DEFAULT_HZ;
     do {
-        printf("fts-trace: touchThread stage=%u hz=%u fts=%d\n", stage, hz, ftsMode ? 1 : 0);
+        // The FTS path runs at its own fixed rate, so the line reports the clock the transfers below will use.
+        printf("fts-trace: touchThread stage=%u hz=%u fts=%d\n", stage, ftsMode ? TB_FTS_SPI_HZ : hz, ftsMode ? 1 : 0);
         if (!snapshot(*s)) break;
         native_touch_stage_done = 1;
         rows(*s);
@@ -909,15 +918,14 @@ static void touchThread(void *, wait_result_t) {
             // still run, so their trace lines say whether anything past the rails stalls or the rails alone do.
             if (TB_FTS_RAILS_SKIPPED) {printf("fts-trace: ftsRail skipped\n"); traceFlush();}
             else if (!ftsRail(*s)) {fail(2, -6); printf("fts-trace: ftsRail failed, stopping\n"); rows(*s); break;}
-            // The bus is brought up at the clock this engine already ran at on out-45136340399
-            // (TB_SPI_DEFAULT_HZ, 19.2 MHz -- the board DT's spi-max-frequency), not the 4 MHz
-            // bring-up rate: the desktopping image ran GENI-SPI transfers at 19.2 MHz on this same
-            // engine, so no clock that has not been seen working is introduced here.
-            if (!openBus(*s, TB_SPI_DEFAULT_HZ) || !configureClock(*s, TB_SPI_DEFAULT_HZ)) {
+            // The bus runs at TB_FTS_SPI_HZ (4 MHz), the rate the FTS2 vendor driver uses for identification:
+            // 19.2 MHz is the board DT's spi-max-frequency, which the part accepts only once it is programmed.
+            // tb_choose_clock picks div = ceil(sclk / (os * 4 MHz)), so a level always resolves and never errors.
+            if (!openBus(*s, TB_FTS_SPI_HZ) || !configureClock(*s, TB_FTS_SPI_HZ)) {
                 printf("fts-trace: openBus/configureClock failed, stopping\n");
                 break;
             }
-            if (ftsProbe(*s, TB_SPI_DEFAULT_HZ)) {printf("fts-trace: ftsProbe failed, stopping\n"); rows(*s); break;}
+            if (ftsProbe(*s, TB_FTS_SPI_HZ)) {printf("fts-trace: ftsProbe failed, stopping\n"); rows(*s); break;}
             native_touch_stage_done = 3;
             rows(*s);
             printf("fts-trace: fts path complete, id=0x%04x\n", s->ftsId);
