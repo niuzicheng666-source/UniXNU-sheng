@@ -448,8 +448,11 @@ bool enable(Session &s) {
     s.vals[4] = rd32(s.gccHalt.va, TB_HALT_CORE_2X & 0xfff);
     s.vals[5] = rd32(s.gccS4.va, TB_HALT_S4 & 0xfff);
     if (!ok) {fail(2, -110); traceOut("enable", -110); return false;}   // never touch the engine without running clocks
+    // The vendor driver's active set for this engine: MISO/MOSI/CLK at 6 mA with no pull, CS at 16 mA with a pull-up
+    // (0x3 in the low two bits of GPIO_CFG). The CS pull is what holds the line deasserted while the engine is idle.
     const uint32_t cfg = tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_6MA);
-    for (unsigned i = 0; i < 4; ++i) wr32(s.tlmmSpi.va, i * TB_GPIO_STRIDE, cfg);
+    for (unsigned i = 0; i < 3; ++i) wr32(s.tlmmSpi.va, i * TB_GPIO_STRIDE, cfg);
+    wr32(s.tlmmSpi.va, 3 * TB_GPIO_STRIDE, tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_16MA) | TB_PULL_UP);
     for (unsigned i = 0; i < 4; ++i) s.vals[9 + i] = rd32(s.tlmmSpi.va, i * TB_GPIO_STRIDE);
     mark(s, 3);   // the next accesses touch the engine: if the page freezes here, the engine access hung
     if (!mapRegion(TB_QUP_WRAPPER_BASE, 0x2000, s.wrapper) || !mapRegion(TB_SE_BASE, TB_SE_SIZE, s.se)) {
@@ -697,7 +700,10 @@ static int ftsTransfer(struct geni_spi &spi, uint8_t op, uint32_t address, unsig
     // inside geni_spi_transfer's poll loop, so the "xfer" line without its "done" is a hung engine, not a bad id.
     printf("fts-trace: xfer op=%02x addr=0x%08x len=%u total=%u\n", op, address, length, total);
     int r = geni_spi_transfer(&spi, txbuf, rx ? rxbuf : nullptr, total, 0);
-    printf("fts-trace: xfer done op=%02x rc=%d\n", op, r);
+    // The engine's done bit only says the DMA finished, not that it moved every byte: the vendor driver accepts a
+    // transfer only when the received count equals the length. Print both so a short transfer is visible here.
+    printf("fts-trace: xfer done op=%02x rc=%d rx_in=%u tx_in=%u total=%u\n",
+           op, r, spi.last_rx_in, spi.last_tx_in, total);
     if (r) return r;
     if (rx && length) memcpy(rx, rxbuf + head + 1, length);
     return 0;
@@ -728,11 +734,14 @@ static void ftsReset(Session &s) {
     volatile uint32_t *ctl = reinterpret_cast<volatile uint32_t *>(s.tlmmReset.va);
     ctl[0] = tb_pin_cfg(0, TB_FTS_DRIVE_6MA) | (1u << 9);   // function 0 (GPIO), 6 mA, output enable
     __asm__ volatile("dsb sy" ::: "memory");
+    // TLMM GPIO_IN_OUT: bit 0 is the input status, bit 1 is the output level (BluetoothProbe and WifiProbe write 2
+    // for high and 0 for low, and so does the vendor FTS driver). Writing 1 here sets the input bit and leaves the
+    // output at 0, which held the part in reset through every earlier run.
     ctl[1] = 0;                                             // drive low
     __asm__ volatile("dsb sy" ::: "memory");
     printf("fts-trace: ftsReset gpio%d cfg=%08x driven low\n", TB_FTS_GPIO_RESET, ctl[0]);
     IOSleep(20);
-    ctl[1] = 1;                                             // release high
+    ctl[1] = 2;                                             // bit 1: release high
     __asm__ volatile("dsb sy" ::: "memory");
     printf("fts-trace: ftsReset released high\n");
     // ST FTS needs 20-50 ms from reset release to a usable bus; the previous 20 ms left the first xfer 13.3 ms
@@ -835,41 +844,51 @@ static int ftsProbe(Session &s, unsigned hz) {
     printf("fts-trace: ftsRail layout stride=%u/%u status=%u cmd=%u\n",
            layout.tcs_stride, layout.cmd_stride, layout.status, layout.cmd_data);
     traceFlush();
-    // The lock covers the six sends and nothing else: the log write below takes this same SMMU lock, so every
-    // printf inside stays in the memory msgbuf and the one flush happens after the scope closes.
-    uint32_t irq[6] = {0, 0, 0, 0, 0, 0};   // irq status bits read before each finish clears them
+    // Two atomic three-command votes, as the vendor driver sends them: voltage, enable and mode travel in one TCS
+    // request, so the regulator is never left in a mode it was not told to be in. The lock covers the two votes and
+    // nothing else: the log write below takes this same SMMU lock, so every printf inside stays in the memory msgbuf
+    // and the one flush happens after the scope closes.
+    uint32_t st[2] = {0, 0}, irq[2] = {0, 0};
     {
         AppsSmmuLock tcsOwner;
         printf("fts-trace: ftsRail tcs=%d lock=%d\n", TB_FTS_RSC_TCS, tcsOwner.ready() ? 1 : 0);
-        // Each rail request is bracketed on its own: a TCS that never drains hangs inside one send(), and the
-        // last "send" line without its "done" names which of the six it was.
-        unsigned irqCount = 0;
-        auto send = [&](const char *tag, uint32_t address, uint32_t value) {
-            printf("fts-trace: ftsRail send %s addr=0x%08x val=%u\n", tag, address, value);
-            QcomRpmhWrite writes[16];
-            const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, &address, &value, 1, writes, 16);
-            for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-            IOSleep(2);
-            // QcomRscLayout offsets are relative to the TCS block (DRV base + tcs-offset), so the read needs the same
-            // 0xd00 base the writes above use. Without it this reads a DRV-level register that no TCS touches, and six
-            // samples come back identical no matter what the votes did.
-            if (irqCount < sizeof irq / sizeof irq[0]) irq[irqCount++] = rd32(s.rsc.va, 0xd00 + layout.irq_status);
-            const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 16);
-            for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-            printf("fts-trace: ftsRail send %s done n=%u m=%u\n", tag, n, m);
+        const uint32_t bit = 1u << TB_FTS_RSC_TCS;
+        // The status bit follows the enable: the vendor driver sets it before its trigger, and without it the
+        // completion bit never appears (the interrupt line itself stays masked).
+        wr32(s.rsc.va, 0xd00 + 0x00, rd32(s.rsc.va, 0xd00 + 0x00) | bit);
+        // A wait that never ends would hold the SMMU lock and with it the whole boot: both polls stop after 10 ms.
+        auto waitSet = [&](uint32_t reg, uint32_t mask) {
+            for (unsigned i = 0; i < 1000; ++i) {
+                if (rd32(s.rsc.va, reg) & mask) return true;
+                IODelay(10);
+            }
+            return false;
         };
-        send("dvdd-mode", dvdd.address + 8, 7);              // 7: HPM, as powerRails() and micRail() send it
-        send("dvdd-mv", dvdd.address, TB_FTS_DVDD_MV);       // 1800 mV, the regulator's min = max
-        send("dvdd-en", dvdd.address + 4, 1);
-        send("avdd-mode", avdd.address + 8, 7);
-        send("avdd-mv", avdd.address, TB_FTS_AVDD_MV);       // 2800 mV, the max (NOT 3300)
-        send("avdd-en", avdd.address + 4, 1);
+        // QcomRscLayout offsets are relative to the TCS block, so every access adds the same 0xd00 DRV base.
+        auto vote = [&](unsigned slot, const char *tag, uint32_t base, uint32_t mv) {
+            uint32_t address[3] = {base, base + 4, base + 8};
+            uint32_t data[3] = {mv, 1, 7};                  // 7: PMIC5 HPM, as powerRails() and micRail() send it
+            QcomRpmhWrite writes[32];                       // three commands need 15 writes
+            printf("fts-trace: ftsRail vote %s mv=%u en=1 mode=7\n", tag, mv);
+            const bool idle = waitSet(0xd00 + layout.status, 0xffffffffu);   // TCS_STATUS is 0 while the slot runs
+            const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, address, data, 3, writes, 32);
+            for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+            const bool done = waitSet(0xd00 + layout.irq_status, bit);
+            st[slot] = rd32(s.rsc.va, 0xd00 + layout.status);
+            irq[slot] = rd32(s.rsc.va, 0xd00 + layout.irq_status);
+            const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 32);
+            for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+            printf("fts-trace: ftsRail vote %s done idle=%d done=%d n=%u m=%u\n", tag, idle ? 1 : 0, done ? 1 : 0, n, m);
+        };
+        vote(0, "dvdd", dvdd.address, TB_FTS_DVDD_MV);       // 1800 mV, the regulator's min = max
+        IOSleep(3);
+        vote(1, "avdd", avdd.address, TB_FTS_AVDD_MV);       // 2800 mV, the max (NOT 3300)
     }
-    // Out of the lock: one line for the six handshake reads, then a flush that no longer runs under it.
-    printf("fts-trace: ftsRail irq [0]=0x%08x [1]=0x%08x [2]=0x%08x [3]=0x%08x [4]=0x%08x [5]=0x%08x\n",
-           irq[0], irq[1], irq[2], irq[3], irq[4], irq[5]);
-    // A TCS vote is accepted before the regulator's own ramp completes, so the rails are still settling when the
-    // chip is reset below. 20 ms covers a PMIC5 LDO's ramp; the probe read the id 10 ms after reset release before.
+    // Out of the lock: the handshake of both votes, then a flush that no longer runs under it.
+    printf("fts-trace: ftsRail handshake dvdd status=0x%08x irq=0x%08x avdd status=0x%08x irq=0x%08x bit=0x%08x\n",
+           st[0], irq[0], st[1], irq[1], 1u << TB_FTS_RSC_TCS);
+    // A TCS completion precedes the regulator's own ramp, so the rails are still settling when the chip is reset
+    // below. 20 ms covers a PMIC5 LDO's ramp.
     IOSleep(20);
     traceOut("ftsRail", 0);
     return true;
@@ -883,6 +902,70 @@ extern "C" int boot_log_window_ready(void) __attribute__((weak_import));
 static void touchAwaitLogWindow(void) {
     if (!&boot_log_window_ready) return;
     for (int i = 0; i < 6000 && !boot_log_window_ready(); ++i) IOSleep(10);   // 60 s: the writer's first round lands near 28 s
+}
+
+// ---- GPIO bit-bang fallback -------------------------------------------------------------------------------
+// The vendor driver drives these four pins as plain GPIO when the serial engine reports FIFO_IF_DISABLE=1 (its
+// GSI/DMA mode), which is this board's state as well. Mode 0: data is set while the clock is low and sampled on
+// the rising edge, with the chip selected across the whole frame. IODelay's granularity is a microsecond, so this
+// runs far below 4 MHz; it answers one question - does the part drive MISO at all - and does not carry a scan.
+static void bbLevel(Session &s, unsigned pin, unsigned level) {
+    s.tlmmSpi.va[(pin * TB_GPIO_STRIDE + 4) / 4] = level ? 2u : 0u;   // bit 1 is the output level, bit 0 the input
+}
+static uint32_t bbRead(Session &s, unsigned pin) {return s.tlmmSpi.va[(pin * TB_GPIO_STRIDE + 4) / 4] & 1u;}
+
+static void bitbangFrame(Session &s, const uint8_t *tx, unsigned total, uint8_t *rxAll) {
+    bbLevel(s, TB_GPIO_SPI_CS, 0);
+    for (unsigned i = 0; i < total; ++i) {
+        const uint8_t out = tx ? tx[i] : 0;
+        uint8_t in = 0;
+        for (int b = 7; b >= 0; --b) {
+            bbLevel(s, TB_GPIO_SPI_MOSI, (out >> b) & 1u);
+            IODelay(1);
+            bbLevel(s, TB_GPIO_SPI_CLK, 1);
+            IODelay(1);
+            in = static_cast<uint8_t>((in << 1) | bbRead(s, TB_GPIO_SPI_MISO));
+            bbLevel(s, TB_GPIO_SPI_CLK, 0);
+        }
+        if (rxAll) rxAll[i] = in;
+    }
+    bbLevel(s, TB_GPIO_SPI_CS, 1);
+}
+
+// Same frame as ftsTransfer: opcode, four address bytes, one dummy byte, then the payload from index 6.
+static void bitbangHwWrite8(Session &s, uint32_t address, uint8_t value) {
+    uint8_t tx[16] = {0};
+    tx[0] = kFtsOpHwWrite;
+    for (unsigned i = 0; i < 4; ++i) tx[1 + i] = static_cast<uint8_t>(address >> (8 * (3 - i)));
+    tx[5] = value;
+    bitbangFrame(s, tx, 6, nullptr);
+}
+
+static void bitbangHwRead(Session &s, uint32_t address, uint8_t *data, unsigned length) {
+    uint8_t tx[16] = {0}, rx[16] = {0};
+    tx[0] = kFtsOpHwRead;
+    for (unsigned i = 0; i < 4; ++i) tx[1 + i] = static_cast<uint8_t>(address >> (8 * (3 - i)));
+    bitbangFrame(s, tx, 6 + length, rx);
+    memcpy(data, rx + 6, length);
+}
+
+static void bitbangProbe(Session &s) {
+    volatile uint32_t *t = s.tlmmSpi.va;
+    bbLevel(s, TB_GPIO_SPI_CS, 1);            // the level first, so the pin never drives the wrong one
+    bbLevel(s, TB_GPIO_SPI_CLK, 0);
+    bbLevel(s, TB_GPIO_SPI_MOSI, 0);
+    t[(TB_GPIO_SPI_MISO * TB_GPIO_STRIDE) / 4] = tb_pin_cfg(0, TB_DRIVE_6MA);                       // plain input
+    t[(TB_GPIO_SPI_CLK * TB_GPIO_STRIDE) / 4] = tb_pin_cfg(0, TB_DRIVE_6MA) | (1u << 9);
+    t[(TB_GPIO_SPI_MOSI * TB_GPIO_STRIDE) / 4] = tb_pin_cfg(0, TB_DRIVE_6MA) | (1u << 9);
+    t[(TB_GPIO_SPI_CS * TB_GPIO_STRIDE) / 4] = tb_pin_cfg(0, TB_DRIVE_16MA) | TB_PULL_UP | (1u << 9);
+    __asm__ volatile("dsb sy" ::: "memory");
+    ftsReset(s);
+    bitbangHwWrite8(s, TB_FTS_HW_GPIO_PU, TB_FTS_HW_GPIO_PU_VALUE);
+    bitbangHwWrite8(s, TB_FTS_HW_MISO_CONFIG, TB_FTS_HW_MISO_VALUE);
+    bitbangHwWrite8(s, TB_FTS_HW_SPI4_CONFIG, TB_FTS_HW_SPI4_VALUE);
+    uint8_t id[2] = {0, 0};
+    bitbangHwRead(s, TB_FTS_HW_CHIP_ID, id, 2);
+    printf("fts-trace: bitbang chip id bytes=%02x %02x want=%04x\n", id[0], id[1], TB_FTS_CHIP_ID);
 }
 
 static void touchThread(void *, wait_result_t) {
@@ -925,7 +1008,16 @@ static void touchThread(void *, wait_result_t) {
                 printf("fts-trace: openBus/configureClock failed, stopping\n");
                 break;
             }
-            if (ftsProbe(*s, TB_FTS_SPI_HZ)) {printf("fts-trace: ftsProbe failed, stopping\n"); rows(*s); break;}
+            if (ftsProbe(*s, TB_FTS_SPI_HZ)) {
+                // The engine path did not produce the id. The vendor driver's answer to this same hardware state
+                // (FIFO_IF_DISABLE=1) is to drive the four pins as GPIO, so the same frame is repeated that way: if
+                // the bit-banged read also returns ff ff, the part is not driving MISO at all and the bus
+                // configuration is not what is wrong.
+                bitbangProbe(*s);
+                printf("fts-trace: ftsProbe failed, stopping\n");
+                rows(*s);
+                break;
+            }
             native_touch_stage_done = 3;
             rows(*s);
             printf("fts-trace: fts path complete, id=0x%04x\n", s->ftsId);

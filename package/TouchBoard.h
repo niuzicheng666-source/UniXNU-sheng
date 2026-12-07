@@ -49,6 +49,8 @@
 #define TB_GPIO_IRQ 25                        // novatek,irq-gpio = <&tlmm 25 0x2001>
 #define TB_FUNC_QUP1_SE4 1                    // PINGROUP(44..47, qup1_se4, ...): function slot 1
 #define TB_DRIVE_6MA 2                        // drive-strength = <6>: 2 mA steps encoded as (mA/2)-1
+#define TB_DRIVE_16MA 7                       // the vendor's CS line: 16 mA
+#define TB_PULL_UP 3u                         // GPIO_CFG [1:0]: 0 none, 3 pull-up
 #define TB_SPI_MODE 0                         // sheng.dts touchscreen@0: spi-max-frequency 19200000, mode 0
 #define TB_SPI_DEFAULT_HZ 19200000u   // board DT: touchscreen spi-max-frequency = <19200000>
 #define TB_SPI_MAX_HZ 19200000u
