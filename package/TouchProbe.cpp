@@ -910,9 +910,11 @@ static void touchAwaitLogWindow(void) {
 // the rising edge, with the chip selected across the whole frame. IODelay's granularity is a microsecond, so this
 // runs far below 4 MHz; it answers one question - does the part drive MISO at all - and does not carry a scan.
 static void bbLevel(Session &s, unsigned pin, unsigned level) {
-    s.tlmmSpi.va[(pin * TB_GPIO_STRIDE + 4) / 4] = level ? 2u : 0u;   // bit 1 is the output level, bit 0 the input
+    reinterpret_cast<volatile uint32_t *>(s.tlmmSpi.va)[(pin * TB_GPIO_STRIDE + 4) / 4] = level ? 2u : 0u;   // bit 1 is the output level, bit 0 the input
 }
-static uint32_t bbRead(Session &s, unsigned pin) {return s.tlmmSpi.va[(pin * TB_GPIO_STRIDE + 4) / 4] & 1u;}
+static uint32_t bbRead(Session &s, unsigned pin) {
+    return reinterpret_cast<volatile uint32_t *>(s.tlmmSpi.va)[(pin * TB_GPIO_STRIDE + 4) / 4] & 1u;
+}
 
 static void bitbangFrame(Session &s, const uint8_t *tx, unsigned total, uint8_t *rxAll) {
     bbLevel(s, TB_GPIO_SPI_CS, 0);
@@ -950,7 +952,7 @@ static void bitbangHwRead(Session &s, uint32_t address, uint8_t *data, unsigned 
 }
 
 static void bitbangProbe(Session &s) {
-    volatile uint32_t *t = s.tlmmSpi.va;
+    volatile uint32_t *t = reinterpret_cast<volatile uint32_t *>(s.tlmmSpi.va);
     bbLevel(s, TB_GPIO_SPI_CS, 1);            // the level first, so the pin never drives the wrong one
     bbLevel(s, TB_GPIO_SPI_CLK, 0);
     bbLevel(s, TB_GPIO_SPI_MOSI, 0);
