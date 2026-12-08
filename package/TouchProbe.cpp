@@ -837,6 +837,9 @@ static void ftsMapPoint(uint32_t tx, uint32_t ty, uint32_t max_x, uint32_t max_y
     *out_y_raw = (TB_FTS_PUBLISH_Y_MAX - 1) - py;
 }
 
+static void ftsReset(Session &s);
+static int ftsConfigureSpi4(struct geni_spi &spi, uint8_t *txbuf, uint8_t *rxbuf, uint32_t buf_len);
+
 // The reporting loop. Runs on the touch thread once the id proves the part is there, and does not return:
 // nothing after this point in touchThread depends on it, and the boot is already past every stage it gates.
 static void ftsEventLoop(Session &s) {
