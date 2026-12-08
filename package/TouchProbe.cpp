@@ -683,6 +683,19 @@ static bool armTouchIrq(Session &s) {
  * opcode and address go out, then one dummy byte precedes every read. */
 static const uint8_t kFtsOpHwWrite = 0xfa;
 static const uint8_t kFtsOpHwRead = 0xfb;
+// The firmware register space is a separate address map with two address bytes: the event FIFO, the scan-mode
+// switch and the host-data-memory request all live there, and none of them answers to the four-byte hardware map.
+static const uint8_t kFtsOpFwWrite = 0xb2;
+static const uint8_t kFtsOpFwRead = 0xb1;
+static const uint8_t kFtsOpHdmRead = 0xb7;
+static const uint32_t kFtsFwFifo = 0x0060;
+static const uint32_t kFtsFwScanMode = 0x0010;
+static const uint32_t kFtsFwHdmReq = 0x0023;
+static const uint32_t kFtsEventSize = 8;
+// Event types of the vendor protocol; 0x00 is an empty FIFO slot, not an event.
+static const uint8_t kFtsEventReady = 0x03, kFtsEventEnter = 0x13, kFtsEventMotion = 0x23, kFtsEventLeave = 0x33,
+                     kFtsEventError = 0xf3;
+static const unsigned kFtsMaxTouches = 10;
 
 // One chip-select, opcode + big-endian address out; for a read, head + 1 + len clocks with the data
 // landing after the dummy byte.
@@ -716,6 +729,203 @@ static int ftsHwWrite8(struct geni_spi &spi, uint32_t address, uint8_t value, ui
 static int ftsHwRead(struct geni_spi &spi, uint32_t address, uint8_t *data, uint32_t length, uint8_t *txbuf, uint8_t *rxbuf,
                      uint32_t buf_len) {
     return ftsTransfer(spi, kFtsOpHwRead, address, 4, nullptr, data, length, txbuf, rxbuf, buf_len);
+}
+
+// ---- firmware register space: two address bytes, same dummy-before-read framing ---------------------------
+// The quiet variants skip the per-transfer trace lines: the event loop runs hundreds of these a second, and each
+// trace line would both flood the ring and cost a synchronous medium write if anything flushed it.
+static uint8_t gFtsTx[64], gFtsRx[64];
+
+static int ftsFwWrite8(struct geni_spi &spi, uint32_t address, uint8_t value) {
+    // A write returns no data, so it has no dummy byte: opcode, two address bytes, one value byte.
+    const uint32_t head = 3;
+    if (head + 1 > sizeof gFtsTx) return -22;
+    memset(gFtsTx, 0, head + 1);
+    gFtsTx[0] = kFtsOpFwWrite;
+    gFtsTx[1] = static_cast<uint8_t>(address >> 8);
+    gFtsTx[2] = static_cast<uint8_t>(address);
+    gFtsTx[3] = value;
+    return geni_spi_transfer(&spi, gFtsTx, nullptr, head + 1, 0);
+}
+
+// Returns 0 and fills length bytes on success. One dummy byte precedes the data, as every FTS read has.
+static int ftsFwRead(struct geni_spi &spi, uint8_t op, uint32_t address, uint8_t *data, uint32_t length) {
+    const uint32_t head = 3;
+    const uint32_t total = head + 1 + length;
+    if (total > sizeof gFtsTx || total > sizeof gFtsRx) return -22;
+    memset(gFtsTx, 0, total);
+    memset(gFtsRx, 0, total);
+    gFtsTx[0] = op;
+    gFtsTx[1] = static_cast<uint8_t>(address >> 8);
+    gFtsTx[2] = static_cast<uint8_t>(address);
+    const int r = geni_spi_transfer(&spi, gFtsTx, gFtsRx, total, 0);
+    if (r) return r;
+    memcpy(data, gFtsRx + head + 1, length);
+    return 0;
+}
+
+static int ftsReadEvent(struct geni_spi &spi, uint8_t *event) {
+    return ftsFwRead(spi, kFtsOpFwRead, kFtsFwFifo, event, kFtsEventSize);
+}
+
+// ---- the FTS2 reporting path -----------------------------------------------------------------------------
+// The vendor driver's system information exchange: request the host data memory from the chip's firmware register,
+// wait for the request flag to clear, then read the block. It carries the reporting resolution, which is the only
+// runtime source for the coordinate maxima; the device tree's numbers are the fallback.
+struct FtsSysInfo {uint32_t max_x, max_y, fw_ver, config_ver; bool valid;};
+
+static FtsSysInfo ftsSysInfo(struct geni_spi &spi) {
+    FtsSysInfo info = {TB_FTS_X_MAX, TB_FTS_Y_MAX, 0, 0, false};
+    uint8_t done = 0xff, block[32] = {0};
+    if (ftsFwWrite8(spi, kFtsFwHdmReq, 0x01)) {printf("fts-trace: sysinfo request failed\n"); return info;}
+    for (int i = 0; i < 300 && done != 0; ++i) {
+        IOSleep(10);
+        if (ftsFwRead(spi, kFtsOpFwRead, kFtsFwHdmReq, &done, 1)) {printf("fts-trace: sysinfo poll failed\n"); return info;}
+    }
+    if (done != 0 || ftsFwRead(spi, kFtsOpHdmRead, 0x0000, block, sizeof block) || block[0] != 0x01) {
+        printf("fts-trace: sysinfo unavailable done=%02x header=%02x, using %u x %u\n", done, block[0], info.max_x, info.max_y);
+        return info;
+    }
+    const uint32_t max_x = block[24] | block[25] << 8, max_y = block[26] | block[27] << 8;
+    info.fw_ver = block[16] | block[17] << 8;
+    info.config_ver = block[22] | block[23] << 8;
+    if (max_x > 1 && max_y > 1) {info.max_x = max_x; info.max_y = max_y; info.valid = true;}
+    printf("fts-trace: sysinfo fw=%04x config=%04x max=%u,%u nodes=%u,%u\n",
+           info.fw_ver, info.config_ver, info.max_x, info.max_y, block[28], block[29]);
+    return info;
+}
+
+static int ftsScanOn(struct geni_spi &spi) {
+    const int r = ftsFwWrite8(spi, kFtsFwScanMode, 0x01);
+    printf("fts-trace: scan on rc=%d\n", r);
+    return r;
+}
+
+// Waits for the controller-ready event the firmware posts after a reset. Bounded: the vendor allows 100 x 10 ms.
+static bool ftsAwaitReady(struct geni_spi &spi) {
+    uint8_t e[kFtsEventSize];
+    for (int i = 0; i < 100; ++i) {
+        if (!ftsReadEvent(spi, e) && e[0] == kFtsEventReady) return true;
+        IOSleep(10);
+    }
+    printf("fts-trace: no ready event after reset\n");
+    return false;
+}
+
+/* One touch slot as the HID source expects it: published units, long axis in x, short axis in y. */
+struct FtsContact {bool down; uint32_t x, y;};
+
+// Controller coordinates to published units. The controller reports 0..max_x-1 across the short side and
+// 0..max_y-1 along the long side, so the axes swap by default; fts-flip bit 0 mirrors x, bit 1 mirrors y and
+// bit 2 keeps the axes unswapped, which is the vendor driver's own encoding (its default is 2).
+static void ftsMapPoint(uint32_t tx, uint32_t ty, uint32_t max_x, uint32_t max_y, unsigned flip,
+                        uint32_t *out_x, uint32_t *out_y, uint32_t *out_y_raw) {
+    if (tx >= max_x) tx = max_x - 1;
+    if (ty >= max_y) ty = max_y - 1;
+    uint32_t u, v;                                  // 0..65535 along the published long and short axes
+    if (flip & 4) {u = tx * 65535u / (max_x - 1); v = ty * 65535u / (max_y - 1);}
+    else          {u = ty * 65535u / (max_y - 1); v = tx * 65535u / (max_x - 1);}
+    if (flip & 1) u = 65535u - u;
+    if (flip & 2) v = 65535u - v;
+    uint32_t px = u * (TB_FTS_PUBLISH_X_MAX - 1) / 65535u;
+    uint32_t py = v * (TB_FTS_PUBLISH_Y_MAX - 1) / 65535u;
+    if (px >= TB_FTS_PUBLISH_X_MAX) px = TB_FTS_PUBLISH_X_MAX - 1;
+    if (py >= TB_FTS_PUBLISH_Y_MAX) py = TB_FTS_PUBLISH_Y_MAX - 1;
+    *out_x = px;
+    *out_y = py;
+    // publish() mirrors y itself (20319 - y), so the y handed to it is the complement of the screen position.
+    *out_y_raw = (TB_FTS_PUBLISH_Y_MAX - 1) - py;
+}
+
+// The reporting loop. Runs on the touch thread once the id proves the part is there, and does not return:
+// nothing after this point in touchThread depends on it, and the boot is already past every stage it gates.
+static void ftsEventLoop(Session &s) {
+    struct geni_spi &spi = s.spi;
+    unsigned flip = 2;
+    PE_parse_boot_argn("fts-flip", &flip, sizeof flip);
+    if (flip > 7) flip = 2;
+
+    // Full reset, then the chip's own SPI-pin setup, exactly as the vendor's bring-up orders it.
+    uint8_t txbuf[64], rxbuf[64];
+    ftsReset(s);
+    if (ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf)) {printf("fts-trace: scan setup failed\n"); return;}
+    if (!ftsAwaitReady(spi)) {printf("fts-trace: running without a ready event\n");}
+    const FtsSysInfo info = ftsSysInfo(spi);
+    if (ftsScanOn(spi)) {printf("fts-trace: scan mode refused\n"); return;}
+
+    FtsContact contact[kFtsMaxTouches] = {};
+    unsigned logged = 0, frames = 0, events = 0, errors = 0;
+    printf("fts-trace: event loop flip=%u max=%u,%u\n", flip, info.max_x, info.max_y);
+
+    for (;;) {
+        bool changed = false;
+        for (unsigned n = 0; n < 100; ++n) {
+            uint8_t e[kFtsEventSize];
+            const int r = ftsReadEvent(spi, e);
+            // An empty slot, an all-ones read or a failed transfer all mean the FIFO is drained for this round.
+            if (r || e[0] == 0x00 || e[0] == 0xff) break;
+            ++events;
+            const uint32_t id = e[1] >> 4, kind = e[1] & 0xf;
+            if (e[0] == kFtsEventError) {
+                ++errors;
+                if (logged < 16) {++logged; printf("fts-trace: error event %02x %02x\n", e[0], e[1]);}
+                continue;
+            }
+            if (e[0] == kFtsEventReady) {
+                // The controller restarted on its own: nothing it reported before is still down.
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) contact[i].down = false;
+                ftsScanOn(spi);
+                changed = true;
+                continue;
+            }
+            if (id >= kFtsMaxTouches) continue;
+            if (e[0] == kFtsEventLeave) {
+                if (contact[id].down) {contact[id].down = false; changed = true;}
+                contact[id].x = contact[id].y = 0;
+                continue;
+            }
+            if (e[0] != kFtsEventEnter && e[0] != kFtsEventMotion) continue;
+            if (kind == 0) continue;                 // hover reports carry no contact
+            const uint32_t tx = e[2] | e[3] << 8, ty = e[4] | e[5] << 8;
+            uint32_t px, py, pyRaw;
+            ftsMapPoint(tx, ty, info.max_x, info.max_y, flip, &px, &py, &pyRaw);
+            if (logged < 16) {
+                ++logged;
+                printf("fts-trace: ev %02x id=%u kind=%u raw=%u,%u -> %u,%u\n", e[0], id, kind, tx, ty, px, py);
+            }
+            if (!contact[id].down || contact[id].x != px || contact[id].y != pyRaw) {
+                contact[id].down = true;
+                contact[id].x = px;
+                contact[id].y = pyRaw;
+                changed = true;
+            }
+        }
+        if (changed) {
+            // Only a real change reaches the HID source: the panel reports empty frames at ~100 Hz otherwise.
+            nvt_contact out[NVT_SLOTS];
+            unsigned n = 0;
+            for (unsigned i = 0; i < kFtsMaxTouches && n < NVT_SLOTS; ++i) {
+                if (!contact[i].down) continue;
+                out[n].slot = static_cast<int>(n);
+                out[n].tracking_id = static_cast<int>(i) + 1;   // the panel's identifiers are 1..10, as the core's are
+                out[n].x = static_cast<int>(contact[i].x);
+                out[n].y = static_cast<int>(contact[i].y);
+                out[n].peak = out[n].area = out[n].weight = 0;
+                ++n;
+            }
+            publish(n, out);
+            ++frames;
+            native_touch_frames = frames;
+            native_touch_contacts = n;
+            if (n) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
+        }
+        if ((frames & 0x3f) == 0 && frames) {
+            // A periodic line, not a per-frame one: the ring is 128 KiB and userland fills it within seconds.
+            native_touch_valid = events;
+            native_touch_error = static_cast<int>(errors);
+        }
+        IOSleep(10);        // ~100 Hz, the panel's own frame rate
+    }
 }
 
 // configure_spi4() of the reference driver: the chip's SPI pins need this before the first read.
@@ -1023,7 +1233,10 @@ static void touchThread(void *, wait_result_t) {
             native_touch_stage_done = 3;
             rows(*s);
             printf("fts-trace: fts path complete, id=0x%04x\n", s->ftsId);
-            break;                      // read-only: no firmware stage exists after this point
+            // The part answered, so the reporting path starts here. touchThread is its own thread: the loop below
+            // never returns, and nothing that follows this branch in the boot depends on the thread ending.
+            ftsEventLoop(*s);
+            break;                      // reached only if the loop could not start
         }
         if (!openBus(*s, hz) || !configureClock(*s, hz)) break;
         s->tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));

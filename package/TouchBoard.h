@@ -85,6 +85,14 @@ static inline uint32_t tb_pin_cfg(unsigned func, unsigned drive_code) {return (f
 #define TB_FTS_SPI_MODE 0                     // st,spi-pri sets neither spi-cpha nor spi-cpol
 #define TB_FTS_SPI_HZ 4000000u                // the bring-up clock the task fixed; the part runs far higher
 #define TB_FTS_CHIP_ID 0x3652u                // FST2 ("spruce")
+/* The reporting resolution the vendor device tree records (fts,x-max / fts,y-max). The chip's own system
+ * information overrides these at run time; they are the fallback when that exchange does not answer. */
+#define TB_FTS_X_MAX 19140u
+#define TB_FTS_Y_MAX 21600u
+/* The ranges publish() expects: long axis across the panel, short axis down it. These are the touch core's
+ * maxima, the same numbers NativeHidInput normalises to 0..32767. */
+#define TB_FTS_PUBLISH_X_MAX 30480u
+#define TB_FTS_PUBLISH_Y_MAX 20320u
 /* This board's touch part, not a mode: babylon has the FTS2 and no Novatek device at all, so the
  * probe's Novatek stages are dead code here and are refused structurally in TouchProbe.cpp rather
  * than left reachable through a stage number. */
