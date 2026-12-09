@@ -772,10 +772,15 @@ static int ftsReadEvent(struct geni_spi &spi, uint8_t *event) {
 // The vendor driver's system information exchange: request the host data memory from the chip's firmware register,
 // wait for the request flag to clear, then read the block. It carries the reporting resolution, which is the only
 // runtime source for the coordinate maxima; the device tree's numbers are the fallback.
-struct FtsSysInfo {uint32_t max_x, max_y, fw_ver, config_ver; bool valid;};
+// The scaling denominators come from the device tree and never from this exchange. Two corner taps measured on the
+// panel (raw 5,21075 at the bottom right and raw 19130,0 at the top left) invert to max_x about 21590 and max_y at
+// most 21075, i.e. the chip reports the two axes the other way round from the DT's x-max/y-max names. The vendor
+// driver reads this block only to print the resolution and scales with its DT values, so the host-data memory is
+// logged and nothing else.
+struct FtsSysInfo {uint32_t max_x, max_y, fw_ver, config_ver, chip_x, chip_y; bool valid;};
 
 static FtsSysInfo ftsSysInfo(struct geni_spi &spi) {
-    FtsSysInfo info = {TB_FTS_X_MAX, TB_FTS_Y_MAX, 0, 0, false};
+    FtsSysInfo info = {TB_FTS_X_MAX, TB_FTS_Y_MAX, 0, 0, 0, 0, false};
     uint8_t done = 0xff, block[32] = {0};
     if (ftsFwWrite8(spi, kFtsFwHdmReq, 0x01)) {printf("fts-trace: sysinfo request failed\n"); return info;}
     for (int i = 0; i < 300 && done != 0; ++i) {
@@ -783,15 +788,16 @@ static FtsSysInfo ftsSysInfo(struct geni_spi &spi) {
         if (ftsFwRead(spi, kFtsOpFwRead, kFtsFwHdmReq, &done, 1)) {printf("fts-trace: sysinfo poll failed\n"); return info;}
     }
     if (done != 0 || ftsFwRead(spi, kFtsOpHdmRead, 0x0000, block, sizeof block) || block[0] != 0x01) {
-        printf("fts-trace: sysinfo unavailable done=%02x header=%02x, using %u x %u\n", done, block[0], info.max_x, info.max_y);
+        printf("fts-trace: sysinfo unavailable done=%02x header=%02x, scaling %u x %u\n", done, block[0], info.max_x, info.max_y);
         return info;
     }
-    const uint32_t max_x = block[24] | block[25] << 8, max_y = block[26] | block[27] << 8;
     info.fw_ver = block[16] | block[17] << 8;
     info.config_ver = block[22] | block[23] << 8;
-    if (max_x > 1 && max_y > 1) {info.max_x = max_x; info.max_y = max_y; info.valid = true;}
-    printf("fts-trace: sysinfo fw=%04x config=%04x max=%u,%u nodes=%u,%u\n",
-           info.fw_ver, info.config_ver, info.max_x, info.max_y, block[28], block[29]);
+    info.chip_x = block[24] | block[25] << 8;
+    info.chip_y = block[26] | block[27] << 8;
+    info.valid = true;
+    printf("fts-trace: sysinfo fw=%04x config=%04x chip=%u,%u nodes=%u,%u scaling %u x %u\n",
+           info.fw_ver, info.config_ver, info.chip_x, info.chip_y, block[28], block[29], info.max_x, info.max_y);
     return info;
 }
 
@@ -858,7 +864,7 @@ static void ftsEventLoop(Session &s) {
 
     FtsContact contact[kFtsMaxTouches] = {};
     unsigned logged = 0, frames = 0, events = 0, errors = 0;
-    printf("fts-trace: event loop flip=%u max=%u,%u\n", flip, info.max_x, info.max_y);
+    printf("fts-trace: event loop flip=%u scaling=%u,%u\n", flip, TB_FTS_X_MAX, TB_FTS_Y_MAX);
 
     for (;;) {
         bool changed = false;
@@ -891,7 +897,9 @@ static void ftsEventLoop(Session &s) {
             if (kind == 0) continue;                 // hover reports carry no contact
             const uint32_t tx = e[2] | e[3] << 8, ty = e[4] | e[5] << 8;
             uint32_t px, py, pyRaw;
-            ftsMapPoint(tx, ty, info.max_x, info.max_y, flip, &px, &py, &pyRaw);
+            // The denominators are the device tree's, as the vendor driver scales: TB_FTS_X_MAX over the short
+            // side and TB_FTS_Y_MAX along the long one. The chip's own block reports them swapped.
+            ftsMapPoint(tx, ty, TB_FTS_X_MAX, TB_FTS_Y_MAX, flip, &px, &py, &pyRaw);
             if (logged < 16) {
                 ++logged;
                 printf("fts-trace: ev %02x id=%u kind=%u raw=%u,%u -> %u,%u\n", e[0], id, kind, tx, ty, px, py);
