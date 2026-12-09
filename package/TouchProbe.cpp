@@ -859,7 +859,9 @@ static void ftsEventLoop(Session &s) {
     ftsReset(s);
     if (ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf)) {printf("fts-trace: scan setup failed\n"); return;}
     if (!ftsAwaitReady(spi)) {printf("fts-trace: running without a ready event\n");}
-    const FtsSysInfo info = ftsSysInfo(spi);
+    // Logging only: the scaling denominators stay the DT constants, so the result is not bound (an unused
+    // variable is an error under this build's -Werror).
+    ftsSysInfo(spi);
     if (ftsScanOn(spi)) {printf("fts-trace: scan mode refused\n"); return;}
 
     FtsContact contact[kFtsMaxTouches] = {};
