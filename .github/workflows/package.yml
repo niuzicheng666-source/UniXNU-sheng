@@ -235,15 +235,25 @@ jobs:
           # the supplicant's deps/ tree was never staged, so prepare-supplicant.py's --check
           # failed on the missing kernel sources and the w1.fi archive.
           python3 - <<'PY'
-          import json, pathlib
+          import json, pathlib, posixpath
           # git 2.56 refuses sparse-checkout patterns with a leading slash
-          # ("specify directories rather than patterns"); strip it in the
-          # submodule's lock in place (idempotent, the tree is not committed).
+          # ("specify directories rather than patterns") or a single file
+          # ("not a directory"); rewrite the submodule's lock in place to
+          # cone-mode directories (a file becomes its parent directory,
+          # which also contains the REQUIRED file). Idempotent; the edit is
+          # left in the checkout, which makes update_submodules() skip it.
           path = pathlib.Path('drivers/Ath12kWifi/tools/source-lock.json')
           lock = json.loads(path.read_text())
           for source in lock.values():
-              if isinstance(source, dict) and isinstance(source.get('paths'), list):
-                  source['paths'] = [p[1:] if p.startswith('/') else p for p in source['paths']]
+              if not (isinstance(source, dict) and isinstance(source.get('paths'), list)):
+                  continue
+              fixed = []
+              for entry in source['paths']:
+                  entry = entry[1:] if entry.startswith('/') else entry
+                  if not entry.endswith('/') and '.' in posixpath.basename(entry):
+                      entry = posixpath.dirname(entry) + '/'
+                  fixed.append(entry)
+              source['paths'] = sorted(set(fixed))
           path.write_text(json.dumps(lock, indent=2) + '\n')
           PY
           python3 drivers/Ath12kWifi/tools/fetch-sources.py
