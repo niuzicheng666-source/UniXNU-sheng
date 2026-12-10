@@ -228,6 +228,13 @@ jobs:
                   raise SystemExit('WCN7850 firmware differs from the manifest: ' + name)
               print('staged', name, len(data))
           PY
+      - name: fetch wifi supplicant sources
+        working-directory: device
+        run: |
+          # build-wifi-userspace.py runs while the Wi-Fi addon is built; until this step existed
+          # the supplicant's deps/ tree was never staged, so prepare-supplicant.py's --check
+          # failed on the missing kernel sources and the w1.fi archive.
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
       - name: pin the babylon ZAP into the UniXNU build tree
         working-directory: device
         run: |
