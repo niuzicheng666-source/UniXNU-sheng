@@ -256,6 +256,17 @@ jobs:
               source['paths'] = sorted(set(fixed))
           path.write_text(json.dumps(lock, indent=2) + '\n')
           PY
+          # freebsd-src's releng/15.1 branch moved after the lock was cut, so
+          # fetch-sources.py's --branch clone lands on a newer HEAD and fails
+          # its commit check. Stage the locked commit first (GitHub serves
+          # reachable commits by SHA); the script then only verifies it.
+          if [ ! -d drivers/Ath12kWifi/deps/freebsd ]; then
+            git init -q drivers/Ath12kWifi/deps/freebsd
+            git -C drivers/Ath12kWifi/deps/freebsd remote add origin https://github.com/freebsd/freebsd-src.git
+          fi
+          git -C drivers/Ath12kWifi/deps/freebsd fetch -q --depth 1 --filter=blob:none origin 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+          git -C drivers/Ath12kWifi/deps/freebsd checkout -q --detach FETCH_HEAD
+          git -C drivers/Ath12kWifi/deps/freebsd sparse-checkout init --cone
           python3 drivers/Ath12kWifi/tools/fetch-sources.py
       - name: pin the babylon ZAP into the UniXNU build tree
         working-directory: device
