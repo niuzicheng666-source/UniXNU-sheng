@@ -122,6 +122,8 @@ extern volatile uint32_t native_adreno_tl_cap __attribute__((weak_import));
 extern volatile uint32_t native_adreno_tl_count __attribute__((weak_import));
 extern volatile uint32_t native_gop_wait_ring_count __attribute__((weak_import));
 extern volatile uint64_t native_gop_wait_ring[64][3] __attribute__((weak_import));
+extern char native_gpu_zap_row[64] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint32_t native_gop_wait_reasons[4] __attribute__((weak_import));
 extern char *PE_boot_args(void);
 extern char boot_log_autoreset_text[200];
@@ -399,6 +401,11 @@ static void rings_build(void) {
          (unsigned)((r[6] >> 16) & 15), (unsigned)((r[6] >> 20) & 15), (unsigned)((r[6] >> 24) & 255), r[7]);
     }
   }
+  // The last ZAP row and the user client's WaitFence method: compose() writes neither under sheng-diag, so the export carries its own.
+  if (&native_gpu_zap_row && native_gpu_zap_row[0]) RT("[zap] %s\n", native_gpu_zap_row);
+  if (&native_adreno_method_stats && native_adreno_method_stats[6][0])
+    RT("[gpu wait] method 6 WaitFence calls=%u fails=%u last=%x us=%u\n", native_adreno_method_stats[6][0],
+       native_adreno_method_stats[6][1], native_adreno_method_stats[6][2], native_adreno_method_stats[6][3]);
   if (&boot_client_target_count && boot_client_target_count) {
     RT("# client sampler targets: C <pid> <shared cache slide hex> <main image address hex> <name> <first seen us> (samples %u, kernel.client.bin)\n", client_kept);
     for (unsigned i = 0; i < boot_client_target_count && i < 32; ++i) {

@@ -107,6 +107,7 @@ extern volatile uint64_t native_gop_wait_stats[7] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_wait[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall[24] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_mem[59] __attribute__((weak_import));
+extern char native_gpu_zap_row[64] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_unstick[15] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_fence_pending[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_wptr_fence[4] __attribute__((weak_import));
@@ -719,6 +720,19 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       if (n > 100) {at = put(out, at, cap, row, sizeof row); n = snprintf(row, sizeof row, "[gpu methods+]");}
       n += snprintf(row + n, sizeof row - n, " %u:%u/%u/%u", m, native_adreno_method_stats[m][0], native_adreno_method_stats[m][1], native_adreno_method_stats[m][3]);
     }
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // The last ZAP row (GpuPowerProbe.cpp zapRow): the page slot it is also written to belongs to the heartbeat, this copy does not.
+  if (log_gpu_on && (&native_gpu_zap_row && native_gpu_zap_row[0])) {
+    char row[96];
+    snprintf(row, sizeof row, "[zap] %s", native_gpu_zap_row);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // The user client's WaitFence method (method 6), whose last IOReturn the calls/failures/us row does not print.
+  if (log_gpu_on && (&native_adreno_method_stats && native_adreno_method_stats[6][0])) {
+    char row[160];
+    snprintf(row, sizeof row, "[gpu wait] calls=%u fails=%u last=%x us=%u", native_adreno_method_stats[6][0],
+             native_adreno_method_stats[6][1], native_adreno_method_stats[6][2], native_adreno_method_stats[6][3]);
     at = put(out, at, cap, row, sizeof row);
   }
   if (log_gpu_on && (&native_adreno_vm_phase_us && (native_adreno_vm_phase_us[0][0] || native_adreno_vm_phase_us[1][0]))) {

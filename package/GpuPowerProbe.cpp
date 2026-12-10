@@ -580,6 +580,9 @@ extern "C" {
 int32_t native_gpu_zap[8];
 // per SMC (init, mem_setup, auth): milliseconds and INTERRUPTED resumes; free pages before the zap and 2 s after its last step
 uint32_t native_gpu_zap_cost[6], native_gpu_zap_free[2];
+// The latest Z row as zapRow formatted it: the page slot it is also written to is reused by the heartbeat, the ring and the
+// diagnostic export read this copy instead.
+char native_gpu_zap_row[64];
 extern unsigned int vm_page_free_count __attribute__((weak));
 }
 uint32_t rd32le(const uint8_t *p) {return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;}
@@ -599,6 +602,7 @@ void zapRow() {
     snprintf(row, sizeof row, "Z%d/%u i%d.%u.%u m%d.%u.%u a%d.%u.%u s%d f%d", z[0], zapLimit(), z[1], c[0] & 0xffff,
              c[0] >> 16, z[3], c[1] & 0xffff, c[1] >> 16, z[5], c[2] & 0xffff, c[2] >> 16, z[7],
              int32_t(native_gpu_zap_free[1] - native_gpu_zap_free[0]));
+    memcpy(native_gpu_zap_row, row, sizeof row);
     setRow(2, row);
 }
 void zapEnd() {
