@@ -265,8 +265,8 @@ jobs:
             git -C drivers/Ath12kWifi/deps/freebsd remote add origin https://github.com/freebsd/freebsd-src.git
           fi
           git -C drivers/Ath12kWifi/deps/freebsd fetch -q --depth 1 --filter=blob:none origin 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-          git -C drivers/Ath12kWifi/deps/freebsd checkout -q --detach FETCH_HEAD
           git -C drivers/Ath12kWifi/deps/freebsd sparse-checkout init --cone
+          git -C drivers/Ath12kWifi/deps/freebsd checkout -q --detach FETCH_HEAD
           python3 drivers/Ath12kWifi/tools/fetch-sources.py
       - name: pin the babylon ZAP into the UniXNU build tree
         working-directory: device
@@ -275,10 +275,13 @@ jobs:
           import hashlib, json, pathlib
           data = pathlib.Path('firmware/a740_zap.babylon.elf').read_bytes()
           digest = hashlib.sha256(data).hexdigest()
+          # fetch-adreno-inputs.py also compares the Git blob identity
+          # ("Pinned Git blob identity differs" when only bytes/sha256 move).
+          blob = hashlib.sha1(('blob ' + str(len(data)) + '\0').encode() + data).hexdigest()
           key = 'qcom/sm8550/sheng/a740_zap.mbn'
           pins_path = pathlib.Path('../UniXNU/scripts/data/adreno-inputs.json')
           pins = json.loads(pins_path.read_text())
-          pins['firmware']['files'][key].update({'bytes': len(data), 'sha256': digest})
+          pins['firmware']['files'][key].update({'bytes': len(data), 'sha256': digest, 'git_blob_sha1': blob})
           pins_path.write_text(json.dumps(pins, indent=2) + '\n')
           dst = pathlib.Path('.cache/firmware/sheng-gpu') / key
           dst.parent.mkdir(parents=True, exist_ok=True)
