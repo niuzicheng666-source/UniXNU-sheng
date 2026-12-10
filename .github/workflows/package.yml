@@ -234,6 +234,18 @@ jobs:
           # build-wifi-userspace.py runs while the Wi-Fi addon is built; until this step existed
           # the supplicant's deps/ tree was never staged, so prepare-supplicant.py's --check
           # failed on the missing kernel sources and the w1.fi archive.
+          python3 - <<'PY'
+          import json, pathlib
+          # git 2.56 refuses sparse-checkout patterns with a leading slash
+          # ("specify directories rather than patterns"); strip it in the
+          # submodule's lock in place (idempotent, the tree is not committed).
+          path = pathlib.Path('drivers/Ath12kWifi/tools/source-lock.json')
+          lock = json.loads(path.read_text())
+          for source in lock.values():
+              if isinstance(source, dict) and isinstance(source.get('paths'), list):
+                  source['paths'] = [p[1:] if p.startswith('/') else p for p in source['paths']]
+          path.write_text(json.dumps(lock, indent=2) + '\n')
+          PY
           python3 drivers/Ath12kWifi/tools/fetch-sources.py
       - name: pin the babylon ZAP into the UniXNU build tree
         working-directory: device
