@@ -203,6 +203,48 @@ jobs:
           if not path.is_file() and os.environ['INIT_DATA'] != 'true':
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
+      - name: stage WCN7850 firmware inputs
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, urllib.request
+          commit = '053da477a5c338ac28d7c1c869e8c3ff7ca24d11'
+          base = 'https://raw.githubusercontent.com/ianchb/sheng-firmware/' + commit + '/ath12k/WCN7850/hw2.0/'
+          manifest = json.loads(pathlib.Path('firmware/wcn7850/manifest.json').read_text())['files']
+          headers = {'User-Agent': 'unixnu-ci'}
+          if os.environ.get('GITHUB_TOKEN'):
+              headers['Authorization'] = 'Bearer ' + os.environ['GITHUB_TOKEN']
+          for name, expected in manifest.items():
+              path = pathlib.Path('firmware/wcn7850') / name
+              data = path.read_bytes() if path.is_file() else None
+              if data is None:
+                  request = urllib.request.Request(base + name, headers=headers)
+                  with urllib.request.urlopen(request, timeout=180) as response:
+                      data = response.read()
+                  path.write_bytes(data)
+              if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() != expected['sha256']:
+                  raise SystemExit('WCN7850 firmware differs from the manifest: ' + name)
+              print('staged', name, len(data))
+          PY
+      - name: pin the babylon ZAP into the UniXNU build tree
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          data = pathlib.Path('firmware/a740_zap.babylon.elf').read_bytes()
+          digest = hashlib.sha256(data).hexdigest()
+          key = 'qcom/sm8550/sheng/a740_zap.mbn'
+          pins_path = pathlib.Path('../UniXNU/scripts/data/adreno-inputs.json')
+          pins = json.loads(pins_path.read_text())
+          pins['firmware']['files'][key].update({'bytes': len(data), 'sha256': digest})
+          pins_path.write_text(json.dumps(pins, indent=2) + '\n')
+          dst = pathlib.Path('.cache/firmware/sheng-gpu') / key
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          dst.write_bytes(data)
+          print('ZAP:', len(data), digest)
+          PY
       - name: package
         working-directory: device
         env:
