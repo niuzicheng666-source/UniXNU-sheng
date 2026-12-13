@@ -29,8 +29,8 @@ slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
 D, R = abi['display'], abi['request']
 
 
-def run(cmd, **kw):
-    return subprocess.check_output([str(x) for x in cmd], timeout=300, **kw)
+def run(cmd, timeout=300, **kw):
+    return subprocess.check_output([str(x) for x in cmd], timeout=timeout, **kw)
 
 
 def require(v, why):
