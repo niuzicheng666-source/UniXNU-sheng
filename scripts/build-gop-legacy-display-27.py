@@ -498,6 +498,22 @@ for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomS
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'MhiBoot', 'GeniI2c'):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))
     board_objects.append(board_dir / (stem + '.o'))
+# Wi-Fi: the probe, the module's network side (its classes register late), and the
+# Ath12kWifi module objects, as on iPadOS 17.
+wifi_cpp = KITS / 'WifiProbe.cpp'
+wifi_obj = board_dir / 'WifiProbe.o'
+wifinet_cpp = KITS / 'WifiNet.cpp'
+wifinet_obj = board_dir / 'WifiNet.o'
+wifinet_late = board_dir / 'WifiNet.late.o'
+compile_cpp(wifi_cpp, wifi_obj, ('-I', str(WIFI / 'include')))
+compile_cpp(wifinet_cpp, wifinet_obj, ('-I', str(WIFI / 'include')))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     wifinet_obj, wifinet_late])
+# The module prints one "OBJ <path>" line per object; every object joins the archive.
+wifi_module_objs = [Path(line.split(' ', 1)[1]) for line in
+                    run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'], text=True,
+                        timeout=1800).splitlines() if line.startswith('OBJ ')]
+board_objects += [wifi_obj, wifinet_late, *wifi_module_objs]
 # The audio DSP's firmware file reader goes through the VFS: BSD flags.
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'AdspFirmware.o')
@@ -662,6 +678,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'scripts/hid-device-24A446.json', hid_probe]
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp')]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / 'scripts/usb-xdci-24A446.json', ROOT / 'scripts/usb-xhci-24A446.json']
+sources += [wifi_cpp, wifinet_cpp]
 
 
 def source_name(path):
