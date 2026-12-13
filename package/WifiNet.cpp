@@ -59,7 +59,7 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak));
 // macOS: WifiAwdl.cpp defines this. The 27 profile does not build that file, and the kernel link does
 // not accept a weak_import reference, so a weak no-op keeps the power path linkable; a strong
 // definition from WifiAwdl.cpp still wins wherever that file is linked in.
-extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak)) {}
+extern "C" __attribute__((weak)) void sheng_wifi_awdl_radio_power(int on) {}
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
