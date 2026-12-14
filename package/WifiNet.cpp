@@ -726,9 +726,15 @@ int apple80211(bool set, apple80211req &rq) {
         if (bad) return EINVAL;
         scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
       }
-      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
+      // A held network not heard for SHENG_WIFI_HELD_MS is not handed out (WifiScanPolicy.h): an all-stale cache cannot answer
+      // a cached scan, so that scan goes on the air and its end also expires what the module holds. The policy's "held" stays
+      // the module's whole count, not the fresh one: a join keeps the channel even when everything held is stale.
+      unsigned freshCount = 0;
+      { nw_bss_info held; const int held_count = nw_wifi_bss_count();
+        for (int i = 0; i < held_count; i++) if (!nw_wifi_bss_get(i, &held) && !sheng_wifi_held_stale(held.age_ms)) ++freshCount; }
+      { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held, %d fresh", scanType, ssidLength, nw_wifi_bss_count(), freshCount); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      if (scanType == kScanTypeCached && freshCount > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
